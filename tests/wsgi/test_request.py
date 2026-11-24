@@ -2,6 +2,7 @@ import asyncio
 import io
 import os
 import asyncio
+import pytest
 
 from muscles import JsonResponseBody
 from muscles import XmlResponseBody
@@ -15,6 +16,7 @@ from muscles import ApplicationMeta
 from muscles import Configurator
 from muscles import Model, Column, Key, Numeric, List, String, Enum, Date, DateTime
 from muscles.asgi.asgi.request import RequestMaker
+from muscles.asgi.asgi.error_handler import ApplicationException
 
 
 def start_response(status, headers):
@@ -131,6 +133,30 @@ def test_request_maker_normalizes_path_and_keeps_query_string():
 
     assert request.path == "/api/documents"
     assert request.query == {"page": "1"}
+
+
+def test_request_body_idle_timeout_returns_request_timeout(monkeypatch):
+    monkeypatch.setenv("MUSCLES_REQUEST_BODY_IDLE_TIMEOUT", "0.01")
+
+    async def stalled_receive():
+        await asyncio.Event().wait()
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/upload",
+        "raw_path": b"/upload",
+        "query_string": b"",
+        "headers": [(b"host", b"example.test")],
+        "server": ("example.test", 80),
+        "client": ("127.0.0.1", 1234),
+    }
+
+    with pytest.raises(ApplicationException) as exc_info:
+        asyncio.run(RequestMaker(scope, stalled_receive).make())
+
+    assert exc_info.value.status == 408
 
 
 def test_request_origin_reads_lowercase_asgi_header():

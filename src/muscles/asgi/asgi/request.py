@@ -921,7 +921,12 @@ class RequestMaker:
         more_body = True
 
         while more_body:
-            message = await self.receive()
+            try:
+                message = await asyncio.wait_for(self.receive(), timeout=float(os.environ.get('MUSCLES_REQUEST_BODY_IDLE_TIMEOUT', '60')))
+            except asyncio.TimeoutError as exc:
+                raise ApplicationException(status=408, reason='Request body timed out', body='Request body timed out') from exc
+            if message['type'] == 'http.disconnect':
+                raise asyncio.CancelledError("Client disconnected while sending request body")
             if message['type'] == 'lifespan.startup':
                 body += message.get('body', b'')
                 more_body = message.get('more_body', False)
