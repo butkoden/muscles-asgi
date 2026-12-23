@@ -3,6 +3,7 @@ import io
 import traceback
 import logging
 import inspect
+from contextvars import ContextVar
 from collections import OrderedDict
 from typing import Any, cast
 
@@ -51,6 +52,14 @@ class AsgiTransport(Transport):
     Транспорт стратегии ASGI
     """
 
+    def __init__(self):
+        super().__init__()
+        # The transport is shared by concurrent requests; ASGI callbacks must
+        # therefore live in the current task context, not on the instance.
+        self._request_context: ContextVar[tuple[Any, Any, Any] | None] = ContextVar(
+            f"asgi_request_context_{id(self)}", default=None
+        )
+
     def _asgi_headers(self, headers):
         encoded = []
         for key, value in headers:
@@ -69,10 +78,14 @@ class AsgiTransport(Transport):
         :param kwargs[start_response]: Метод для ответа
         :return:
         """
-        self.scope = kwargs['scope']
-        self.receive = kwargs['receive']
-        self.send = kwargs['send']
-        return await self.handler(self.scope, self.receive, self.send, otel_tracer=kwargs.get("otel_tracer"))
+        scope = kwargs['scope']
+        receive = kwargs['receive']
+        send = kwargs['send']
+        token = self._request_context.set((scope, receive, send))
+        try:
+            return await self.handler(scope, receive, send, otel_tracer=kwargs.get("otel_tracer"))
+        finally:
+            self._request_context.reset(token)
 
     async def handler(self, scope, receive, send, otel_tracer=None):
         """
@@ -102,35 +115,39 @@ class AsgiTransport(Transport):
         if evnetStorage is None:
             evnetStorage = Dependency.resolve(EventsStorageInterface)
         try:
-            if self.scope['type'] == 'lifespan':
+            request_context = self._request_context.get()
+            if request_context is None:
+                raise RuntimeError("ASGI response is outside an active request context")
+            scope, _receive, send = request_context
+            if scope['type'] == 'lifespan':
                 message = response.request.body if response.request is not None else None
 
                 if message is not None and message['type'] == 'lifespan.startup':
                     self.server.logger.debug("ASGI lifespan startup")
-                    await self.send({"type": "lifespan.startup.complete"})
+                    await send({"type": "lifespan.startup.complete"})
 
                 elif message is not None and message['type'] == 'lifespan.shutdown':
                     self.server.logger.debug("ASGI lifespan shutdown")
-                    await self.send({"type": "lifespan.shutdown.complete"})
+                    await send({"type": "lifespan.shutdown.complete"})
                     return
 
-            elif self.scope['type'] == 'http':
+            elif scope['type'] == 'http':
                 before_response = getattr(evnetStorage, "get", lambda _key: None)('before_response')
                 if before_response:
                     for handler in before_response:
                         response = handler(response)
 
                 # Обработка HTTP-запроса
-                if self.scope['method'] == 'OPTIONS':
+                if scope['method'] == 'OPTIONS':
                     self._remember_response_status(response, status=204)
                     protocol_response = MakeResponse(response=response)
                     self.server.logger.debug("ASGI OPTIONS status=%s", protocol_response.status)
-                    await self.send({
+                    await send({
                         'type': 'http.response.start',
                         'status': 204,  # Нет контента
                         'headers': self._asgi_headers(protocol_response.headers),
                     })
-                    await self.send({
+                    await send({
                         'type': 'http.response.body',
                         'body': b'',
                     })
@@ -138,18 +155,18 @@ class AsgiTransport(Transport):
                     self._remember_response_status(response)
                     protocol_response = MakeResponse(response=response)
                     self.server.logger.debug("ASGI response status=%s", protocol_response.status)
-                    await self.send({
+                    await send({
                         'type': 'http.response.start',
                         'status': int(protocol_response.status),
                         'headers': self._asgi_headers(protocol_response.headers),
                     })
                     # Отправка тела ответа
-                    await self.send({
+                    await send({
                         'type': 'http.response.body',
                         'body': protocol_response.body,
                     })
 
-            elif self.scope['type'] == 'websocket':
+            elif scope['type'] == 'websocket':
                 # Обработка WebSocket-сообщений
                 raise Exception('WebSocket not implemented')
 
